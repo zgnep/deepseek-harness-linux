@@ -5,7 +5,7 @@
 - `linux/patches/*.patch`：相对官方上游源码的 Linux 桌面构建补丁。
 - `.github/workflows/build-linux.yml` 与 `linux/installer/`：同步、构建、发布和安装脚本。
 
-每次发布都由 GitHub Actions 重新检出官方上游，按文件名顺序对干净源码应用全部 patch，再构建 x64 与 arm64 的 AppImage、deb、rpm、tar.gz。当前补丁基线为上游 `dsh-v0.3.0-rc.1`（`0.3.0-rc.1`）。
+每次发布都由 GitHub Actions 重新检出官方上游，按文件名顺序对干净源码应用全部 patch，再构建 x64 与 arm64 的 AppImage、deb、rpm、tar.gz。当前补丁基线为上游 `dsh-v0.3.0-rc.2`（`0.3.0-rc.2`）。
 
 ## 工作方式
 

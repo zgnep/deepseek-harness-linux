@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       upstream_tag:
-        description: 'Upstream release tag, for example dsh-v0.3.0-rc.1 (empty resolves the newest dsh-v* tag)'
+        description: 'Upstream release tag, for example dsh-v0.3.0-rc.2 (empty resolves the newest dsh-v* tag)'
         required: false
         type: string
         default: ''

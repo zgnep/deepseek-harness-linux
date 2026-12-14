@@ -114,7 +114,7 @@ index 0000000000..1629d9ee3b
 +  }
 +}
 diff --git a/apps/desktop/scripts/package-target.ts b/apps/desktop/scripts/package-target.ts
-index 285a3e5091..514a7e52ee 100644
+index db884c4728..f136deac42 100644
 --- a/apps/desktop/scripts/package-target.ts
 +++ b/apps/desktop/scripts/package-target.ts
 @@ -25,6 +25,7 @@ import { suggestDesktopBuildVersion } from './desktop-build-version-discovery.ts
@@ -133,9 +133,9 @@ index 285a3e5091..514a7e52ee 100644
 -  const recordPath = join(artifactsRoot, desktopBuildRecordFilename(target.name))
 +  const update = resolveLinuxCommunityUpdate(environment, target.platform, environment.DSH_DESKTOP_UNSIGNED === '1')
 +    ?? resolveDesktopAutoUpdateConfig(environment, target.platform, target.arch)
-+  const recordPath = join(artifactsRoot, update.environment === 'community'
-+    ? `${target.name}-release.json`
-+    : desktopBuildRecordFilename(target.name))
++  const recordName = target.name === 'linux-arm64'
++    ? `${target.name}-release.json` : desktopBuildRecordFilename(target.name)
++  const recordPath = join(artifactsRoot, recordName)
    const temporaryPath = `${recordPath}.tmp`
    writeFileSync(temporaryPath, `${JSON.stringify({
      schemaVersion: 1,
