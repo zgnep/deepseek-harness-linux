@@ -1,0 +1,434 @@
+name: Build Linux desktop from upstream
+
+on:
+  schedule:
+    # Check for a new upstream `dsh-v*` release every six hours.
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Upstream release tag, for example dsh-v0.3.0-rc.1 (empty resolves the newest dsh-v* tag)'
+        required: false
+        type: string
+        default: ''
+      force:
+        description: 'Rebuild and replace the release even when this commit and patch set were already published'
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches:
+      - master
+      - main
+    paths:
+      - '.github/workflows/build-linux.yml'
+      - 'linux/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-desktop-release
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve upstream and decide whether to build
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      commit: ${{ steps.resolve.outputs.commit }}
+      project_commit: ${{ steps.resolve.outputs.project_commit }}
+      patch_sha256: ${{ steps.resolve.outputs.patch_sha256 }}
+      build_key: ${{ steps.resolve.outputs.build_key }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+    steps:
+      - name: Check out this repository's patches
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve a pinned upstream commit and check the previous release
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.upstream_tag }}
+          FORCE_REBUILD: ${{ inputs.force == true }}
+          UPSTREAM_REPOSITORY: ${{ vars.UPSTREAM_REPOSITORY || 'deepseek-ai/deepseek-harness' }}
+        run: |
+          set -euo pipefail
+
+          upstream_url="https://github.com/${UPSTREAM_REPOSITORY}.git"
+          if [[ -n "$REQUESTED_TAG" ]]; then
+            tag="$REQUESTED_TAG"
+            [[ "$tag" == dsh-v* ]] || tag="dsh-v${tag#v}"
+          else
+            tags="$(git ls-remote --tags --refs "$upstream_url" 'refs/tags/dsh-v*' \
+              | sed 's#.*refs/tags/##')"
+            tag="$(printf '%s\n' "$tags" | python3 linux/scripts/latest-upstream-tag.py)"
+          fi
+          [[ "$tag" =~ ^dsh-v[0-9A-Za-z._-]+$ ]] || {
+            echo "::error::No valid upstream dsh-v* release tag was found (got '${tag}')"
+            exit 1
+          }
+
+          commit="$(git ls-remote --tags "$upstream_url" "refs/tags/${tag}^{}" | awk 'NR == 1 { print $1 }')"
+          if [[ -z "$commit" ]]; then
+            commit="$(git ls-remote --tags "$upstream_url" "refs/tags/${tag}" | awk 'NR == 1 { print $1 }')"
+          fi
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::Upstream tag ${tag} is missing or does not point to a commit"
+            exit 1
+          }
+
+          version="${tag#dsh-v}"
+          mapfile -t patches < <(find linux/patches -maxdepth 1 -type f -name '*.patch' -print | LC_ALL=C sort)
+          ((${#patches[@]} > 0)) || {
+            echo '::error::linux/patches contains no patch files'
+            exit 1
+          }
+          patch_sha256="$(sha256sum "${patches[@]}" | sha256sum | awk '{ print $1 }')"
+          build_key="$(printf '%s\n%s\n%s\n%s\n' \
+            "$UPSTREAM_REPOSITORY" "$commit" "$GITHUB_SHA" "$patch_sha256" | sha256sum | awk '{ print $1 }')"
+
+          should_build=true
+          release_tag="v${version}"
+          if [[ "$FORCE_REBUILD" != "true" ]]; then
+            published="$(gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" \
+              --json isDraft,isPrerelease \
+              --jq '(.isDraft == false) and (.isPrerelease == false)' 2>/dev/null || true)"
+            if [[ "$published" == "true" ]]; then
+              info_dir="$(mktemp -d)"
+              if gh release download "$release_tag" --repo "$GITHUB_REPOSITORY" \
+                --pattern BUILD-INFO.json --dir "$info_dir" >/dev/null 2>&1 \
+                && grep -qF "\"key\": \"${build_key}\"" "$info_dir/BUILD-INFO.json"; then
+                should_build=false
+              fi
+              rm -rf "$info_dir"
+            fi
+          fi
+
+          echo "Upstream: ${UPSTREAM_REPOSITORY} ${tag} (${commit})"
+          echo "Version: ${version}; patches: ${#patches[@]} (${patch_sha256})"
+          echo "Build key: ${build_key}; should_build: ${should_build}"
+          {
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "commit=${commit}"
+            echo "project_commit=${GITHUB_SHA}"
+            echo "patch_sha256=${patch_sha256}"
+            echo "build_key=${build_key}"
+            echo "should_build=${should_build}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Package Linux ${{ matrix.arch }}
+    needs: resolve
+    if: needs.resolve.outputs.should_build == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+        with:
+          path: .project
+          persist-credentials: false
+
+      - name: Check out the resolved upstream commit
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.UPSTREAM_REPOSITORY || 'deepseek-ai/deepseek-harness' }}
+          ref: ${{ needs.resolve.outputs.commit }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Apply this repository's patches to clean upstream source
+        shell: bash
+        run: |
+          set -euo pipefail
+          count=0
+          for patch in "$GITHUB_WORKSPACE"/.project/linux/patches/*.patch; do
+            [[ -f "$patch" ]] || {
+              echo '::error::No patch files found'
+              exit 1
+            }
+            echo "Checking and applying $(basename "$patch")"
+            git -C source apply --check "$patch"
+            git -C source apply "$patch"
+            count=$((count + 1))
+          done
+          echo "Applied ${count} patch file(s) to upstream $(git -C source rev-parse HEAD)"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Enable the pnpm version required by upstream
+        working-directory: source
+        run: |
+          package_manager="$(node -p "require('./package.json').packageManager")"
+          case "$package_manager" in
+            pnpm@*) ;;
+            *) echo "::error::Unsupported upstream packageManager: $package_manager"; exit 1 ;;
+          esac
+          corepack enable
+          corepack prepare "$package_manager" --activate
+          pnpm --version
+
+      - name: Install Linux packaging tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rpm xvfb
+
+      - name: Install upstream dependencies
+        working-directory: source
+        run: pnpm install --frozen-lockfile
+
+      - name: Package unsigned community Linux desktop artifacts
+        working-directory: source/apps/desktop
+        env:
+          DSH_DESKTOP_UNSIGNED: '1'
+          DSH_DESKTOP_TARGET_PLATFORM: linux
+          DSH_DESKTOP_TARGET_ARCH: ${{ matrix.arch }}
+          DSH_DESKTOP_APP_ID: com.deepseek.harness
+          DSH_DESKTOP_LINUX_COMMUNITY: '1'
+          DSH_DESKTOP_LINUX_UPDATE_URL: https://github.com/${{ github.repository }}/releases/latest/download
+        run: pnpm run package:linux:${{ matrix.arch }}:local
+
+      - name: Smoke-test the AppImage under Xvfb
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifacts="source/apps/desktop/.desktop-build/targets/linux-${{ matrix.arch }}/unsigned-artifacts"
+          appimage="$(find "$artifacts" -maxdepth 1 -type f -name '*.AppImage' -print -quit)"
+          [[ -n "$appimage" ]] || {
+            echo "::error::No AppImage was produced in $artifacts"
+            exit 1
+          }
+          chmod +x "$appimage"
+          smoke_root="/tmp/dsh-smoke-${GITHUB_RUN_ID}-${{ matrix.arch }}"
+          log="${smoke_root}.log"
+          rm -rf "$smoke_root" "$log"
+          mkdir -p "$smoke_root/home" "$smoke_root/profile"
+
+          set +e
+          timeout 180 xvfb-run -a env DSH_HOME="$smoke_root/home" \
+            "$PWD/$appimage" --appimage-extract-and-run --no-sandbox \
+            --user-data-dir="$smoke_root/profile" >"$log" 2>&1 &
+          pid=$!
+          set -e
+
+          ready=false
+          for _ in $(seq 1 75); do
+            if grep -q 'dsh web: http' "$log"; then
+              ready=true
+              break
+            fi
+            if ! kill -0 "$pid" 2>/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+
+          kill "$pid" 2>/dev/null || true
+          wait "$pid" 2>/dev/null || true
+          pkill -f -- "$smoke_root/profile" 2>/dev/null || true
+          pkill -f -- "$smoke_root/home" 2>/dev/null || true
+
+          if [[ "$ready" != "true" ]]; then
+            echo "::error::The AppImage did not become ready"
+            cat "$log"
+            exit 1
+          fi
+          echo 'AppImage started and served the desktop host'
+
+      - name: Stage release artifacts and the architecture-specific update feed
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch='${{ matrix.arch }}'
+          artifacts="source/apps/desktop/.desktop-build/targets/linux-${arch}/unsigned-artifacts"
+          stage="dist/linux-${arch}"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+
+          shopt -s nullglob
+          for pattern in '*.AppImage' '*.deb' '*.rpm' '*.tar.gz'; do
+            files=("$artifacts"/$pattern)
+            ((${#files[@]} > 0)) || {
+              echo "::error::No ${pattern} artifact was produced for ${arch}"
+              exit 1
+            }
+            cp -- "${files[@]}" "$stage/"
+          done
+          blockmaps=("$artifacts"/*.blockmap)
+          if ((${#blockmaps[@]} > 0)); then
+            cp -- "${blockmaps[@]}" "$stage/"
+          fi
+          shopt -u nullglob
+
+          if [[ "$arch" == 'arm64' && -f "$artifacts/stable-linux-arm64.yml" ]]; then
+            feed_source="$artifacts/stable-linux-arm64.yml"
+          else
+            feed_source="$artifacts/stable-linux.yml"
+          fi
+          [[ -s "$feed_source" ]] || {
+            echo "::error::The builder did not generate ${feed_source}"
+            find "$artifacts" -maxdepth 1 -type f -printf '%f\n' | sort
+            exit 1
+          }
+          if [[ "$arch" == 'arm64' ]]; then
+            cp -- "$feed_source" "$stage/stable-linux-arm64.yml"
+            feed="$stage/stable-linux-arm64.yml"
+          else
+            cp -- "$feed_source" "$stage/stable-linux.yml"
+            feed="$stage/stable-linux.yml"
+          fi
+
+          appimage_name="$(find "$stage" -maxdepth 1 -type f -name '*.AppImage' -printf '%f\n' -quit)"
+          grep -qF "path: ${appimage_name}" "$feed" || {
+            echo "::error::The update feed does not point at the staged AppImage ${appimage_name}"
+            cat "$feed"
+            exit 1
+          }
+          echo "Staged artifacts for ${arch}:"
+          find "$stage" -maxdepth 1 -type f -printf '%f\n' | sort
+
+      - name: Upload Linux ${{ matrix.arch }} artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/linux-${{ matrix.arch }}/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Verify and publish the GitHub release
+    needs: [resolve, build]
+    if: needs.resolve.outputs.should_build == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      UPSTREAM_TAG: ${{ needs.resolve.outputs.tag }}
+      UPSTREAM_COMMIT: ${{ needs.resolve.outputs.commit }}
+      PROJECT_COMMIT: ${{ needs.resolve.outputs.project_commit }}
+      PATCH_SHA256: ${{ needs.resolve.outputs.patch_sha256 }}
+      BUILD_KEY: ${{ needs.resolve.outputs.build_key }}
+      UPSTREAM_REPOSITORY: ${{ vars.UPSTREAM_REPOSITORY || 'deepseek-ai/deepseek-harness' }}
+    steps:
+      - name: Check out this repository's installer
+        uses: actions/checkout@v4
+        with:
+          path: .project
+          persist-credentials: false
+
+      - name: Download both architecture artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: linux-*
+          path: release
+          merge-multiple: true
+
+      - name: Build installer, release metadata, and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed \
+            -e "s|@REPOSITORY@|${GH_REPO}|g" \
+            -e "s|@UPSTREAM_REPOSITORY@|${UPSTREAM_REPOSITORY}|g" \
+            .project/linux/installer/install-linux.sh > release/install-linux.sh
+          chmod 0755 release/install-linux.sh
+
+          cat > release/BUILD-INFO.json <<EOF
+          {
+            "key": "${BUILD_KEY}",
+            "version": "${VERSION}",
+            "upstream": {
+              "repository": "${UPSTREAM_REPOSITORY}",
+              "tag": "${UPSTREAM_TAG}",
+              "commit": "${UPSTREAM_COMMIT}"
+            },
+            "project": {
+              "commit": "${PROJECT_COMMIT}",
+              "patch_sha256": "${PATCH_SHA256}"
+            }
+          }
+          EOF
+
+          [[ -s release/stable-linux.yml ]] || { echo '::error::Missing stable-linux.yml'; exit 1; }
+          [[ -s release/stable-linux-arm64.yml ]] || { echo '::error::Missing stable-linux-arm64.yml'; exit 1; }
+          for pattern in '*.AppImage' '*.deb' '*.rpm' '*.tar.gz'; do
+            count="$(find release -maxdepth 1 -type f -name "$pattern" | wc -l)"
+            [[ "$count" -eq 2 ]] || {
+              echo "::error::Expected two ${pattern} files (x64 and arm64), found ${count}"
+              exit 1
+            }
+          done
+          echo 'Verified both architecture artifact sets and update feeds'
+
+          (
+            cd release
+            find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort \
+              | while IFS= read -r file; do sha256sum "$file"; done > SHA256SUMS.txt
+          )
+          find release -maxdepth 1 -type f -printf '%f\n' | sort
+
+      - name: Publish or refresh the GitHub release
+        shell: bash
+        env:
+          RELEASE_TAG: v${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          mapfile -d '' assets < <(find release -maxdepth 1 -type f -print0 | LC_ALL=C sort -z)
+          [[ "${#assets[@]}" -gt 0 ]] || { echo '::error::No release assets'; exit 1; }
+
+          notes="$(mktemp)"
+          trap 'rm -f "$notes"' EXIT
+          cat > "$notes" <<EOF
+          # DeepSeek Harness ${VERSION} for Linux
+
+          Community x64 and arm64 desktop builds, generated from the official upstream source at tag [${UPSTREAM_TAG}](https://github.com/${UPSTREAM_REPOSITORY}/releases/tag/${UPSTREAM_TAG}).
+
+          - Upstream commit: \`${UPSTREAM_COMMIT}\`
+          - Patch repository commit: \`${PROJECT_COMMIT}\`
+          - Patch set SHA-256: \`${PATCH_SHA256}\`
+          - Packages: AppImage, deb, rpm, tar.gz for x64 and arm64
+          - Unsigned community builds; verify downloads against \`SHA256SUMS.txt\`
+
+          ## Install
+
+          \`\`\`sh
+          curl -fsSL https://github.com/${GH_REPO}/releases/latest/download/install-linux.sh | bash
+          \`\`\`
+
+          The installed \`dsh-update\` command checks or applies later releases. AppImage builds use the stable Linux update feed in this release.
+
+          Upstream version ${VERSION} is published as the latest release so the installer and AppImage updater resolve it. Source code is not vendored here; each build checks out upstream, applies [this repository's patches](https://github.com/${GH_REPO}/tree/${PROJECT_COMMIT}/linux/patches), and packages the result.
+          EOF
+
+          if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --clobber --repo "$GH_REPO"
+            gh release edit "$tag" --repo "$GH_REPO" --draft=false --prerelease=false --latest \
+              --title "DeepSeek Harness ${VERSION} for Linux" --notes-file "$notes"
+          else
+            gh release create "$tag" "${assets[@]}" --repo "$GH_REPO" --target "$PROJECT_COMMIT" \
+              --title "DeepSeek Harness ${VERSION} for Linux" --notes-file "$notes" --latest
+          fi
